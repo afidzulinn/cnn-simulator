@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from './api/client';
 import { BasicConvLab } from './labs/BasicConvLab';
+import { ModernLab } from './labs/ModernLab';
 import { PipelineLab } from './labs/PipelineLab';
 import { TrainingLab } from './labs/TrainingLab';
 
@@ -84,7 +85,7 @@ export function App() {
         {activeTab === 'basic' && <BasicConvLab />}
         {activeTab === 'pipeline' && <PipelineLab />}
         {activeTab === 'training' && <TrainingLab />}
-        {activeTab === 'modern' && <div className="card">Lab 4 sedang disiapkan...</div>}
+        {activeTab === 'modern' && <ModernLab />}
       </main>
     </div>
   );
