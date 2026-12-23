@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { api } from './api/client';
 import { BasicConvLab } from './labs/BasicConvLab';
+import { PipelineLab } from './labs/PipelineLab';
+import { TrainingLab } from './labs/TrainingLab';
 
 type LabId = 'basic' | 'pipeline' | 'training' | 'modern';
 
@@ -35,7 +37,9 @@ export function App() {
             <div className="brand-icon">CNN</div>
             <div>
               <h1 className="brand-title">Simulator CNN Interaktif</h1>
-              <p className="brand-sub">Belajar Convolutional Neural Network dari dasar hingga arsitektur modern</p>
+              <p className="brand-sub">
+                Belajar Convolutional Neural Network dari dasar hingga arsitektur modern
+              </p>
             </div>
           </div>
 
@@ -78,8 +82,8 @@ export function App() {
 
       <main className="main-container">
         {activeTab === 'basic' && <BasicConvLab />}
-        {activeTab === 'pipeline' && <div className="card">Lab 2 sedang disiapkan...</div>}
-        {activeTab === 'training' && <div className="card">Lab 3 sedang disiapkan...</div>}
+        {activeTab === 'pipeline' && <PipelineLab />}
+        {activeTab === 'training' && <TrainingLab />}
         {activeTab === 'modern' && <div className="card">Lab 4 sedang disiapkan...</div>}
       </main>
     </div>
