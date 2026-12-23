@@ -141,6 +141,7 @@ export function PipelineLab() {
       })
       .catch((err: unknown) => {
         if (cancelled) return;
+        setResult(null);
         setError(err instanceof ApiError ? err.message : 'Gagal menjalankan pipeline CNN.');
       });
     return () => {
@@ -266,6 +267,10 @@ export function PipelineLab() {
       explanation: `${prefix}Pooling "${result.filter_names[poolF]}" [${poolR}, ${poolC}] = ${formatNum(cellTrace?.value ?? 0, 2)}, yaitu ${modeDesc} dari layer Aktivasi.`,
     };
   }, [result, selection, poolType]);
+
+  const activePad = result
+    ? Math.max(0, Math.floor((result.padded_input[0].length - channels[0].length) / 2))
+    : 0;
 
   return (
     <div className="section-stack">
@@ -421,11 +426,11 @@ export function PipelineLab() {
                     cellSize={channels.length === 3 ? 28 : 34}
                     fontSize={11}
                     colorMode="input"
-                    paddingBorder={padding}
+                    paddingBorder={activePad}
                     windowCells={trace.inputWindow}
                     onCellClick={(r, c) => {
-                      const ir = r - padding;
-                      const ic = c - padding;
+                      const ir = r - activePad;
+                      const ic = c - activePad;
                       if (ir >= 0 && ir < 6 && ic >= 0 && ic < 6) {
                         togglePixel(cIdx, ir, ic);
                       }

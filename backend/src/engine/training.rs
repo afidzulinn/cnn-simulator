@@ -1274,12 +1274,39 @@ mod tests {
                 seed: Some(9),
             })
             .unwrap();
+        let bad_id = s_bad.session_id.clone();
+        let bad_init_loss = s_bad.loss;
+        let bad_init_kernel = s_bad.kernel_match.as_ref().unwrap().kernel.clone();
         let div = store.step(StepRequest {
-            session_id: s_bad.session_id,
+            session_id: bad_id.clone(),
             steps: 50,
             learning_rate: Some(2.0),
             sample_index: None,
         });
         assert!(div.is_err() && div.unwrap_err().code == "NUMERICAL_INSTABILITY");
+        // Verify atomic rollback preserved epoch 0, loss, and kernel weights.
+        let rolled_back = store
+            .step(StepRequest {
+                session_id: bad_id,
+                steps: 0,
+                learning_rate: None,
+                sample_index: None,
+            })
+            .unwrap();
+        assert_eq!(rolled_back.epoch, 0);
+        assert_eq!(rolled_back.loss, bad_init_loss);
+        assert_eq!(rolled_back.kernel_match.unwrap().kernel, bad_init_kernel);
+    }
+
+    #[test]
+    fn mode_b_dying_relu_produces_exact_zero_conv_grads_and_finite_fc_grads() {
+        let mut state = ClassifierState::new(0.1, 7);
+        state.conv_biases = vec![-100.0, -100.0];
+        let grads = state.compute_batch_gradients();
+        assert!(grads.loss.is_finite());
+        assert!(grads.d_kernels.iter().flatten().flatten().all(|&v| v == 0.0));
+        assert!(grads.d_conv_biases.iter().all(|&v| v == 0.0));
+        assert!(grads.d_fc_weights.iter().flatten().all(|v| v.is_finite()));
+        assert!(grads.d_fc_biases.iter().all(|v| v.is_finite()));
     }
 }

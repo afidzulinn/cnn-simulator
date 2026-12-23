@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api/client';
 import type { PredictResult, TrainMode, TrainingSnapshot } from '../types/cnn';
 import { FormulaCard } from '../components/FormulaCard';
@@ -60,14 +60,14 @@ const DRAW_PRESETS: Record<string, { label: string; grid: number[][] }> = {
   },
 };
 
-export function TrainingLab() {
+export function TrainingLab({ isActive = true }: { isActive?: boolean }) {
   const [mode, setMode] = useState<TrainMode>('kernel_match');
   const [preset, setPreset] = useState('tepi_vertikal');
   const [lr, setLr] = useState(0.002);
   const [snapshot, setSnapshot] = useState<TrainingSnapshot | null>(null);
   const [autoTrain, setAutoTrain] = useState(false);
   const [revealSecret, setRevealSecret] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<{ code: string; message: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   // Mode B custom test canvas
@@ -76,10 +76,24 @@ export function TrainingLab() {
   );
   const [prediction, setPrediction] = useState<PredictResult | null>(null);
 
+  const reqSeqRef = useRef(0);
+  const isSteppingRef = useRef(false);
+
+  useEffect(() => {
+    if (!isActive) setAutoTrain(false);
+  }, [isActive]);
+
   const startNewSession = useCallback(
-    async (nextMode: TrainMode, nextPreset: string, nextLr: number) => {
+    async (
+      nextMode: TrainMode,
+      nextPreset: string,
+      nextLr: number,
+      successNotice?: string
+    ): Promise<boolean> => {
+      const seq = ++reqSeqRef.current;
+      isSteppingRef.current = false;
       setAutoTrain(false);
-      setError(null);
+      setErrorState(null);
       setPrediction(null);
       try {
         const snap = await api.createTrainSession({
@@ -88,83 +102,126 @@ export function TrainingLab() {
           learning_rate: nextLr,
           seed: nextMode === 'kernel_match' ? 42 : 7,
         });
+        if (seq !== reqSeqRef.current) return false;
         setSnapshot(snap);
+        setNotice(successNotice ?? null);
+        return true;
       } catch (err: unknown) {
-        setError(err instanceof ApiError ? err.message : 'Gagal membuat sesi latihan.');
+        if (seq !== reqSeqRef.current) return false;
+        setNotice(null);
+        setErrorState(
+          err instanceof ApiError
+            ? { code: err.code, message: err.message }
+            : { code: 'UNKNOWN', message: 'Gagal membuat sesi latihan.' }
+        );
+        return false;
       }
     },
     []
   );
 
+  const recoverExpiredSession = useCallback(async () => {
+    await startNewSession(
+      mode,
+      preset,
+      lr,
+      'Sesi latihan lama sudah kedaluwarsa (server mungkin restart). Sesi baru berhasil dibuat otomatis.'
+    );
+  }, [mode, preset, lr, startNewSession]);
+
   useEffect(() => {
     void startNewSession(mode, preset, lr);
-    // Only reset when mode or preset changes; lr updates live on next step.
+    // Reset only on mode or preset change; lr updates on next step.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, preset]);
 
   const runSteps = useCallback(
     async (steps: number, sampleIndex?: number) => {
-      if (!snapshot) return;
-      setError(null);
+      if (!snapshot || snapshot.mode !== mode || isSteppingRef.current) return;
+      const seq = ++reqSeqRef.current;
+      isSteppingRef.current = true;
+      setErrorState(null);
       setNotice(null);
       try {
         const next = await api.trainStep({
           session_id: snapshot.session_id,
           steps,
-          learning_rate: lr,
+          learning_rate: steps > 0 ? lr : undefined,
           sample_index: sampleIndex,
         });
+        if (seq !== reqSeqRef.current) return;
         setSnapshot(next);
       } catch (err: unknown) {
+        if (seq !== reqSeqRef.current) return;
         setAutoTrain(false);
         if (err instanceof ApiError && err.code === 'SESSION_NOT_FOUND') {
-          setNotice('Sesi latihan lama sudah kedaluwarsa (server mungkin restart). Sesi baru dibuat otomatis.');
-          await startNewSession(mode, preset, lr);
-        } else {
-          setError(err instanceof ApiError ? err.message : 'Gagal menjalankan langkah latihan.');
+          isSteppingRef.current = false;
+          await recoverExpiredSession();
+          return;
         }
+        setErrorState(
+          err instanceof ApiError
+            ? { code: err.code, message: err.message }
+            : { code: 'UNKNOWN', message: 'Gagal menjalankan langkah latihan.' }
+        );
+      } finally {
+        isSteppingRef.current = false;
       }
     },
-    [snapshot, lr, mode, preset, startNewSession]
+    [snapshot, mode, lr, recoverExpiredSession]
   );
 
   useEffect(() => {
-    if (!autoTrain || !snapshot) return;
+    if (!autoTrain || !isActive || !snapshot || snapshot.mode !== mode) return;
     const timer = window.setInterval(() => {
-      void runSteps(mode === 'kernel_match' ? 1 : 2);
+      if (!isSteppingRef.current) {
+        void runSteps(mode === 'kernel_match' ? 1 : 2);
+      }
     }, 320);
     return () => window.clearInterval(timer);
-  }, [autoTrain, snapshot, mode, runSteps]);
+  }, [autoTrain, isActive, snapshot, mode, runSteps]);
 
-  const runCustomPredict = useCallback(
-    async (grid: number[][]) => {
-      if (!snapshot || snapshot.mode !== 'classifier') return;
-      try {
-        const res = await api.trainPredict({ session_id: snapshot.session_id, input: grid });
-        setPrediction(res);
-      } catch (err: unknown) {
-        if (err instanceof ApiError) {
-          setError(err.message);
-        }
-      }
-    },
-    [snapshot]
-  );
+  const sessionId = snapshot?.session_id ?? null;
+  const snapshotEpoch = snapshot?.epoch ?? null;
+  const snapshotMode = snapshot?.mode ?? null;
 
   useEffect(() => {
-    if (snapshot?.mode === 'classifier') {
-      void runCustomPredict(drawGrid);
-    }
-  }, [snapshot?.epoch, snapshot?.mode, drawGrid, runCustomPredict]);
+    if (!sessionId || snapshotMode !== 'classifier') return;
+    let cancelled = false;
+    api
+      .trainPredict({ session_id: sessionId, input: drawGrid })
+      .then((res) => {
+        if (!cancelled) setPrediction(res);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.code === 'SESSION_NOT_FOUND') {
+          void recoverExpiredSession();
+          return;
+        }
+        if (err instanceof ApiError) {
+          setErrorState({ code: err.code, message: err.message });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, snapshotEpoch, snapshotMode, drawGrid, recoverExpiredSession]);
 
   const switchMode = (next: TrainMode) => {
-    setMode(next);
-    setLr(next === 'kernel_match' ? 0.002 : 0.15);
+    if (next === mode) return;
+    setAutoTrain(false);
+    setSnapshot(null);
+    setPrediction(null);
+    setErrorState(null);
     setNotice(null);
+    setLr(next === 'kernel_match' ? 0.002 : 0.15);
+    setMode(next);
   };
 
-  const km = snapshot?.kernel_match ?? null;
-  const cls = snapshot?.classifier ?? null;
+  const activeSnap = snapshot && snapshot.mode === mode ? snapshot : null;
+  const km = activeSnap?.kernel_match ?? null;
+  const cls = activeSnap?.classifier ?? null;
 
   return (
     <div className="section-stack">
@@ -196,27 +253,44 @@ export function TrainingLab() {
       </div>
 
       {notice && <div className="warn-banner">{notice}</div>}
-      {error && (
+      {errorState && (
         <div className="error-banner" role="alert">
-          <span>{error}</span>
-          <button
-            type="button"
-            className="pill-btn sm"
-            onClick={() => {
-              const safeLr = mode === 'kernel_match' ? 0.002 : 0.15;
-              setLr(safeLr);
-              setError(null);
-            }}
-          >
-            Pakai Learning Rate Aman
-          </button>
+          <span>{errorState.message}</span>
+          {errorState.code === 'NUMERICAL_INSTABILITY' ? (
+            <button
+              type="button"
+              className="pill-btn sm"
+              onClick={() => {
+                setLr(mode === 'kernel_match' ? 0.002 : 0.15);
+                setErrorState(null);
+              }}
+            >
+              Pakai Learning Rate Aman
+            </button>
+          ) : errorState.code === 'SESSION_NOT_FOUND' ? (
+            <button
+              type="button"
+              className="pill-btn sm"
+              onClick={() => void recoverExpiredSession()}
+            >
+              Buat Sesi Baru
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="pill-btn sm"
+              onClick={() => setErrorState(null)}
+            >
+              Tutup
+            </button>
+          )}
         </div>
       )}
 
-      {snapshot && <LearningBanner text={snapshot.insight} />}
+      {activeSnap && <LearningBanner text={activeSnap.insight} />}
 
       {/* Control Strip & Metrics */}
-      {snapshot && (
+      {activeSnap && (
         <div className="card section-stack">
           <div
             style={{
@@ -230,17 +304,19 @@ export function TrainingLab() {
             <div className="metric-strip">
               <div className="metric-chip">
                 <span>Epoch (Putaran)</span>
-                <strong>{snapshot.epoch}</strong>
+                <strong>{activeSnap.epoch}</strong>
               </div>
               <div className="metric-chip">
                 <span>{mode === 'kernel_match' ? 'MSE Loss (Kesalahan)' : 'Cross-Entropy Loss'}</span>
-                <strong>{snapshot.loss >= 10 ? snapshot.loss.toFixed(1) : snapshot.loss.toFixed(4)}</strong>
+                <strong>
+                  {activeSnap.loss >= 10 ? activeSnap.loss.toFixed(1) : activeSnap.loss.toFixed(4)}
+                </strong>
               </div>
-              {snapshot.accuracy !== null && (
+              {activeSnap.accuracy !== null && (
                 <div className="metric-chip">
                   <span>Akurasi Dataset</span>
-                  <strong style={{ color: snapshot.accuracy >= 0.9 ? '#16a34a' : undefined }}>
-                    {(snapshot.accuracy * 100).toFixed(0)}%
+                  <strong style={{ color: activeSnap.accuracy >= 0.9 ? '#16a34a' : undefined }}>
+                    {(activeSnap.accuracy * 100).toFixed(0)}%
                   </strong>
                 </div>
               )}
@@ -314,7 +390,7 @@ export function TrainingLab() {
       )}
 
       {/* MODE A: Kernel Match */}
-      {km && snapshot && (
+      {km && activeSnap && (
         <>
           <div className="card section-stack">
             <strong>1. Langkah Maju (Forward Pass) & Hitung Kesalahan (Error)</strong>
@@ -370,8 +446,19 @@ export function TrainingLab() {
               <div>
                 <strong>2. Pembaruan Bobot (Backpropagation & SGD)</strong>
                 <p className="muted" style={{ margin: '2px 0 0', fontSize: 13 }}>
-                  Setiap angka kernel digeser berlawanan arah gradien:{' '}
-                  <span className="mono">K_baru = K_lama − η × dL/dK</span>
+                  {activeSnap.epoch === 0 ? (
+                    <>
+                      Belum ada pembaruan (Epoch 0). Tekan <strong>+1 Langkah</strong> untuk menerapkan{' '}
+                      <span className="mono">K_baru = K_awal − {lr} × dL/dK</span>.
+                    </>
+                  ) : (
+                    <>
+                      Pembaruan terakhir (Epoch {activeSnap.epoch}):{' '}
+                      <span className="mono">
+                        K_baru = K_lama − {activeSnap.learning_rate} × dL/dK
+                      </span>
+                    </>
+                  )}
                 </p>
               </div>
               <button
@@ -384,34 +471,60 @@ export function TrainingLab() {
             </div>
 
             <div className="conv-equation-row">
-              <MatrixGrid
-                title={snapshot.epoch > 0 ? 'Kernel Sebelumnya (K_lama)' : 'Kernel Awal'}
-                data={km.kernel_before}
-                cellSize={50}
-                fontSize={12}
-                decimals={2}
-                colorMode="sign"
-              />
-              <span className="op-symbol">− {lr} ×</span>
-              <MatrixGrid
-                title="Gradien (dL/dK)"
-                subtitle="Arah koreksi tiap bobot"
-                data={snapshot.epoch > 0 ? km.d_kernel_last_step : km.d_kernel}
-                cellSize={54}
-                fontSize={11}
-                decimals={1}
-                colorMode="sign"
-              />
-              <span className="op-symbol">=</span>
-              <MatrixGrid
-                title="Kernel Saat Ini (K_baru)"
-                subtitle={`Bias = ${formatNum(km.bias, 3)}`}
-                data={km.kernel}
-                cellSize={50}
-                fontSize={12}
-                decimals={2}
-                colorMode="sign"
-              />
+              {activeSnap.epoch === 0 ? (
+                <>
+                  <MatrixGrid
+                    title="Kernel Awal (Epoch 0)"
+                    subtitle={`Bias = ${formatNum(km.bias, 3)}`}
+                    data={km.kernel}
+                    cellSize={50}
+                    fontSize={12}
+                    decimals={2}
+                    colorMode="sign"
+                  />
+                  <span className="op-symbol">·</span>
+                  <MatrixGrid
+                    title="Gradien Awal (dL/dK)"
+                    subtitle="Akan dipakai di Langkah 1"
+                    data={km.d_kernel}
+                    cellSize={54}
+                    fontSize={11}
+                    decimals={1}
+                    colorMode="sign"
+                  />
+                </>
+              ) : (
+                <>
+                  <MatrixGrid
+                    title="Kernel Sebelumnya (K_lama)"
+                    data={km.kernel_before}
+                    cellSize={50}
+                    fontSize={12}
+                    decimals={2}
+                    colorMode="sign"
+                  />
+                  <span className="op-symbol">− {activeSnap.learning_rate} ×</span>
+                  <MatrixGrid
+                    title="Gradien Langkah Terakhir (dL/dK)"
+                    subtitle="Arah koreksi tiap bobot"
+                    data={km.d_kernel_last_step}
+                    cellSize={54}
+                    fontSize={11}
+                    decimals={1}
+                    colorMode="sign"
+                  />
+                  <span className="op-symbol">=</span>
+                  <MatrixGrid
+                    title="Kernel Saat Ini (K_baru)"
+                    subtitle={`Bias = ${formatNum(km.bias, 3)}`}
+                    data={km.kernel}
+                    cellSize={50}
+                    fontSize={12}
+                    decimals={2}
+                    colorMode="sign"
+                  />
+                </>
+              )}
               {revealSecret && (
                 <>
                   <span className="op-symbol">≈</span>
@@ -432,7 +545,7 @@ export function TrainingLab() {
           <div className="two-col">
             <div className="card section-stack">
               <strong>3. Grafik Penurunan Loss</strong>
-              <LossChart history={snapshot.history} />
+              <LossChart history={activeSnap.history} />
             </div>
 
             <div className="card section-stack">
@@ -468,7 +581,7 @@ export function TrainingLab() {
       )}
 
       {/* MODE B: Mini-CNN Classifier */}
-      {cls && snapshot && (
+      {cls && activeSnap && (
         <>
           <div className="two-col">
             <div className="card section-stack">
@@ -505,7 +618,7 @@ export function TrainingLab() {
 
             <div className="card section-stack">
               <strong>2. Kurva Belajar (Loss & Akurasi)</strong>
-              <LossChart history={snapshot.history} showAccuracy />
+              <LossChart history={activeSnap.history} showAccuracy />
             </div>
           </div>
 
@@ -515,7 +628,7 @@ export function TrainingLab() {
               <strong>3. Inspeksi 12 Pola Latih (Klik Sampel Tanpa Mengubah Epoch)</strong>
               <p className="muted" style={{ margin: '2px 0 0', fontSize: 13 }}>
                 Pilih salah satu sampel latih 6×6 untuk melihat aktivasi internal dan tebakan model
-                pada epoch {snapshot.epoch}.
+                pada epoch {activeSnap.epoch}.
               </p>
             </div>
             <div className="sub-tabs">

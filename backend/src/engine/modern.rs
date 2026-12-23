@@ -547,16 +547,32 @@ pub fn compute_conv_compare(req: &ConvCompareRequest) -> Result<ConvCompareResul
         depthwise_maps.push(conv_same_2d(&sample_channels[c], dw_kernels[c]));
     }
 
+    // Genuine non-separable 3x3x3 standard kernel (distinct spatial weights per channel).
+    let std_k_r = vec![
+        vec![0.0, -0.25, 0.0],
+        vec![-0.25, 1.5, -0.25],
+        vec![0.0, -0.25, 0.0],
+    ];
+    let std_k_g = vec![
+        vec![0.5, 0.0, -0.5],
+        vec![0.0, 0.5, 0.0],
+        vec![-0.5, 0.0, 0.5],
+    ];
+    let std_k_b = vec![
+        vec![-0.3, -0.3, -0.3],
+        vec![0.0, 0.4, 0.0],
+        vec![0.3, 0.3, 0.3],
+    ];
+    let std_r = conv_same_2d(&sample_channels[0], &std_k_r);
+    let std_g = conv_same_2d(&sample_channels[1], &std_k_g);
+    let std_b = conv_same_2d(&sample_channels[2], &std_k_b);
+
     let mut standard_out = vec![vec![0.0; 5]; 5];
     let mut pointwise_1x1_out = vec![vec![0.0; 5]; 5];
     let mut separable_out = vec![vec![0.0; 5]; 5];
     for r in 0..5 {
         for c in 0..5 {
-            // Standard Conv fuses all 3 spatial filters directly.
-            let std_sum = depthwise_maps[0][r][c] * 0.5
-                + depthwise_maps[1][r][c] * 0.3
-                + depthwise_maps[2][r][c] * 0.2;
-            standard_out[r][c] = clean_zero(std_sum);
+            standard_out[r][c] = clean_zero(std_r[r][c] + std_g[r][c] + std_b[r][c]);
 
             // 1x1 Pointwise mixes raw channels per pixel.
             let pw_sum = sample_channels[0][r][c] * pw_weights[0]
@@ -592,6 +608,60 @@ pub fn compute_conv_compare(req: &ConvCompareRequest) -> Result<ConvCompareResul
     })
 }
 
+fn conv_same_backward_2d(grad_out: &[Vec<f64>], kernel: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let h = grad_out.len();
+    let w = grad_out[0].len();
+    let k = kernel.len();
+    let pad = (k / 2) as isize;
+    let mut grad_in = vec![vec![0.0; w]; h];
+    for r in 0..h {
+        for c in 0..w {
+            let g = grad_out[r][c];
+            if g == 0.0 {
+                continue;
+            }
+            for kr in 0..k {
+                for kc in 0..k {
+                    let ir = r as isize + kr as isize - pad;
+                    let ic = c as isize + kc as isize - pad;
+                    if ir >= 0 && ir < h as isize && ic >= 0 && ic < w as isize {
+                        grad_in[ir as usize][ic as usize] += g * kernel[kr][kc];
+                    }
+                }
+            }
+        }
+    }
+    grad_in
+}
+
+fn relu_mask_backward(grad: &[Vec<f64>], pre_act: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    grad.iter()
+        .zip(pre_act.iter())
+        .map(|(g_row, p_row)| {
+            g_row
+                .iter()
+                .zip(p_row.iter())
+                .map(|(&g, &p)| if p > 0.0 { g } else { 0.0 })
+                .collect()
+        })
+        .collect()
+}
+
+fn add_2d(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    a.iter()
+        .zip(b.iter())
+        .map(|(ra, rb)| ra.iter().zip(rb.iter()).map(|(&x, &y)| x + y).collect())
+        .collect()
+}
+
+fn l2_norm_2d(m: &[Vec<f64>]) -> f64 {
+    m.iter()
+        .flatten()
+        .map(|&v| v * v)
+        .sum::<f64>()
+        .sqrt()
+}
+
 pub fn compute_residual(req: &ResidualRequest) -> Result<ResidualResult, EngineError> {
     let (h, w) = validate_matrix_2d(&req.input, "input blok residual", 5, 5)?;
     if h != 5 || w != 5 {
@@ -612,11 +682,11 @@ pub fn compute_residual(req: &ResidualRequest) -> Result<ResidualResult, EngineE
     }
 
     let s = req.weight_scale;
-    // Two gentle same-padded 3x3 kernels scaled by weight_scale to show F(x) vs F(x)+x clearly.
+    // Two same-padded 3x3 kernels whose weight sums equal s (nonnegative so positive inputs keep ReLU active).
     let k1 = vec![
-        vec![0.0, -0.15 * s, 0.0],
-        vec![-0.15 * s, 0.7 * s, -0.15 * s],
-        vec![0.0, -0.15 * s, 0.0],
+        vec![0.0, 0.125 * s, 0.0],
+        vec![0.125 * s, 0.5 * s, 0.125 * s],
+        vec![0.0, 0.125 * s, 0.0],
     ];
     let k2 = vec![
         vec![0.05 * s, 0.1 * s, 0.05 * s],
@@ -643,35 +713,90 @@ pub fn compute_residual(req: &ResidualRequest) -> Result<ResidualResult, EngineE
         }
     }
 
-    // Compare gradient magnitude flowing backward from loss (layer = depth) to earliest layer (layer = 1).
-    let mut gradient_flow = Vec::with_capacity(req.depth);
-    for layer in 1..=req.depth {
-        let blocks_from_loss = (req.depth - layer + 1) as i32;
-        let plain_grad = s.powi(blocks_from_loss);
-        // Residual Jacobian is (1 + dF/dx): identity '+1' highway keeps gradients alive even when dF/dx is small.
-        let residual_grad = (1.0 + 0.18 * s).powi(blocks_from_loss);
-        gradient_flow.push(GradientDepthPoint {
-            layer,
-            plain_grad,
-            residual_grad,
-        });
+    // Real multi-layer forward + backward gradient norm propagation through `depth` 5x5 blocks.
+    // Plain stack:    x_{l} = ReLU(Conv2(ReLU(Conv1(x_{l-1}))))
+    // Residual stack: x_{l} = x_{l-1} + Conv2(ReLU(Conv1(x_{l-1})))  (unobstructed identity skip highway)
+    let mut plain_c1_masks = Vec::with_capacity(req.depth);
+    let mut plain_fx_masks = Vec::with_capacity(req.depth);
+    let mut cur_plain = req.input.clone();
+    for _ in 0..req.depth {
+        let c1 = conv_same_2d(&cur_plain, &k1);
+        let r1: Vec<Vec<f64>> = c1
+            .iter()
+            .map(|row| row.iter().map(|&v| v.max(0.0)).collect())
+            .collect();
+        let fx = conv_same_2d(&r1, &k2);
+        cur_plain = fx
+            .iter()
+            .map(|row| row.iter().map(|&v| v.max(0.0)).collect())
+            .collect();
+        plain_c1_masks.push(c1);
+        plain_fx_masks.push(fx);
     }
 
+    let mut resid_c1_masks = Vec::with_capacity(req.depth);
+    let mut cur_resid = req.input.clone();
+    // Use gently damped residual branch (0.35x) as in initialized ResNets so skip highway stays readable.
+    let k2_resid: Vec<Vec<f64>> = k2
+        .iter()
+        .map(|row| row.iter().map(|&v| v * 0.35).collect())
+        .collect();
+    for _ in 0..req.depth {
+        let c1 = conv_same_2d(&cur_resid, &k1);
+        let r1: Vec<Vec<f64>> = c1
+            .iter()
+            .map(|row| row.iter().map(|&v| v.max(0.0)).collect())
+            .collect();
+        let fx = conv_same_2d(&r1, &k2_resid);
+        cur_resid = add_2d(&cur_resid, &fx);
+        resid_c1_masks.push(c1);
+    }
+
+    // Start backward pass with unit L2-norm gradient tensor (5x5 filled with 0.2 -> ||g||_2 = 1.0).
+    let mut g_plain = vec![vec![0.2; 5]; 5];
+    let mut g_resid = vec![vec![0.2; 5]; 5];
+    let mut plain_norms = vec![0.0; req.depth];
+    let mut resid_norms = vec![0.0; req.depth];
+
+    for idx in (0..req.depth).rev() {
+        // Plain backward: dL/dx = Conv1^T(ReLU1'(Conv2^T(ReLU2'(g))))
+        let g_fx = relu_mask_backward(&g_plain, &plain_fx_masks[idx]);
+        let g_r1 = conv_same_backward_2d(&g_fx, &k2);
+        let g_c1 = relu_mask_backward(&g_r1, &plain_c1_masks[idx]);
+        g_plain = conv_same_backward_2d(&g_c1, &k1);
+        plain_norms[idx] = clean_zero(l2_norm_2d(&g_plain));
+
+        // Residual backward: dL/dx = g + Conv1^T(ReLU1'(Conv2^T(g)))
+        let gr_r1 = conv_same_backward_2d(&g_resid, &k2_resid);
+        let gr_c1 = relu_mask_backward(&gr_r1, &resid_c1_masks[idx]);
+        let g_branch = conv_same_backward_2d(&gr_c1, &k1);
+        g_resid = add_2d(&g_resid, &g_branch);
+        resid_norms[idx] = clean_zero(l2_norm_2d(&g_resid));
+    }
+
+    let gradient_flow: Vec<GradientDepthPoint> = (0..req.depth)
+        .map(|i| GradientDepthPoint {
+            layer: i + 1,
+            plain_grad: plain_norms[i],
+            residual_grad: resid_norms[i],
+        })
+        .collect();
+
     let first = &gradient_flow[0];
-    let insight = if s < 0.9 {
+    let insight = if first.plain_grad < 0.05 && first.residual_grad >= 0.5 {
         format!(
-            "Pada kedalaman {} blok dengan skala bobot {:.2}: sinyal gradien di Layer 1 pada jaringan Plain menyusut drastis jadi {:.4} (Vanishing Gradient!), sedangkan di Residual tetap kuat ({:.2}) berkat jalur pintas '+ x' yang memberi turunan identitas +1.",
+            "Pada kedalaman {} blok (skala bobot {:.2}): gradien nyata di Layer 1 pada jaringan Plain menyusut hingga {:.4} (Vanishing Gradient!), sedangkan di Residual tetap kuat ({:.2}) karena jalur pintas '+ x' menyalurkan gradien langsung lewat turunan identitas +1.",
             req.depth, s, first.plain_grad, first.residual_grad
         )
-    } else if s > 1.05 {
+    } else if first.plain_grad > first.residual_grad * 1.25 {
         format!(
-            "Pada skala bobot {:.2} (> 1): jaringan Plain cepat membengkak ({:.2} di Layer 1), sementara Residual tumbuh jauh lebih terkendali ({:.2}) dan tetap meneruskan informasi input asli x.",
+            "Pada skala bobot tinggi ({:.2}): gradien jaringan Plain melonjak drastis di Layer 1 ({:.2}), sedangkan Residual lebih terkendali ({:.2}) sambil tetap mempertahankan sinyal input asli x.",
             s, first.plain_grad, first.residual_grad
         )
     } else {
         format!(
-            "Pada skala bobot {:.2}: jaringan Residual meneruskan sinyal input asli x ditambah koreksi kecil F(x), sehingga blok cukup belajar 'selisihnya saja' — jauh lebih mudah dilatih saat jaringan sangat dalam.",
-            s
+            "Pada kedalaman {} blok (skala bobot {:.2}): magnitudo gradien Layer 1 tercatat Plain = {:.2} vs Residual = {:.2}. Berkat jalur pintas '+ x', blok Residual cukup mempelajari selisih kecil F(x) tanpa kehilangan sinyal input asli.",
+            req.depth, s, first.plain_grad, first.residual_grad
         )
     };
 
@@ -816,5 +941,42 @@ mod tests {
         assert_eq!(res.gradient_flow.len(), 8);
         let earliest = &res.gradient_flow[0];
         assert!(earliest.residual_grad > earliest.plain_grad * 10.0);
+
+        // Regression test (Critical #2): gradient flow must be computed genuinely from input/ReLU masks
+        // (changing input from positive to zero must change plain gradient via ReLU mask)
+        // and insight at weight_scale=1.1 must never falsely claim plain > residual when residual > plain.
+        let res_zero = compute_residual(&ResidualRequest {
+            input: vec![vec![0.0; 5]; 5],
+            depth: 8,
+            weight_scale: 0.5,
+        })
+        .unwrap();
+        assert!(
+            res_zero.gradient_flow[0].plain_grad < earliest.plain_grad,
+            "Plain gradient must reflect actual ReLU activations of input, not a hardcoded formula"
+        );
+        let res_high = compute_residual(&ResidualRequest {
+            input: vec![vec![2.0; 5]; 5],
+            depth: 8,
+            weight_scale: 1.1,
+        })
+        .unwrap();
+        let high_first = &res_high.gradient_flow[0];
+        if high_first.residual_grad >= high_first.plain_grad {
+            assert!(
+                !res_high.insight.contains("Residual tumbuh jauh lebih terkendali"),
+                "Insight contradicted actual numbers: plain={}, residual={}, insight={}",
+                high_first.plain_grad,
+                high_first.residual_grad,
+                res_high.insight
+            );
+        }
+
+        // Regression test (Important #2): standard_out uses genuine non-separable 3D kernel != separable_out.
+        assert_ne!(
+            cmp.sample_demo.standard_out,
+            cmp.sample_demo.separable_out,
+            "standard_out must not duplicate separable_out"
+        );
     }
 }

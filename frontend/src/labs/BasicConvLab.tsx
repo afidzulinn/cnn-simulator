@@ -87,7 +87,7 @@ const KERNEL_PRESETS: Record<string, { label: string; hint: string; grid: number
   },
 };
 
-export function BasicConvLab() {
+export function BasicConvLab({ isActive = true }: { isActive?: boolean }) {
   const [inputPresetKey, setInputPresetKey] = useState('batas_vertikal');
   const [kernelPresetKey, setKernelPresetKey] = useState('tepi_vertikal');
   const [input, setInput] = useState<number[][]>(() =>
@@ -119,6 +119,7 @@ export function BasicConvLab() {
       .catch((err: unknown) => {
         if (cancelled) return;
         setPlaying(false);
+        setResult(null);
         setError(err instanceof ApiError ? err.message : 'Gagal menghitung konvolusi.');
       });
     return () => {
@@ -127,14 +128,21 @@ export function BasicConvLab() {
   }, [input, kernel, bias, padding, stride, dilation]);
 
   useEffect(() => {
-    if (!playing || !result || result.steps.length <= 1) return;
+    if (!isActive) setPlaying(false);
+  }, [isActive]);
+
+  useEffect(() => {
+    if (!playing || !isActive || !result || result.steps.length <= 1) return;
     const timer = window.setInterval(() => {
       setStepIndex((prev) => (prev + 1) % result.steps.length);
     }, 900);
     return () => window.clearInterval(timer);
-  }, [playing, result]);
+  }, [playing, isActive, result]);
 
   const activeStep = result?.steps[Math.min(stepIndex, (result?.steps.length ?? 1) - 1)] ?? null;
+  const activePad = result
+    ? Math.max(0, Math.floor((result.padded_input.length - input.length) / 2))
+    : 0;
 
   const windowCells = useMemo(() => {
     const set = new Set<string>();
@@ -146,8 +154,8 @@ export function BasicConvLab() {
   }, [activeStep]);
 
   const handleToggleInputCell = (paddedRow: number, paddedCol: number) => {
-    const r = paddedRow - padding;
-    const c = paddedCol - padding;
+    const r = paddedRow - activePad;
+    const c = paddedCol - activePad;
     if (r < 0 || r >= input.length || c < 0 || c >= input[0].length) return;
     setInputPresetKey('custom');
     setInput((prev) =>
@@ -207,16 +215,16 @@ export function BasicConvLab() {
         <div className="conv-equation-row">
           <MatrixGrid
             title={
-              padding > 0
-                ? `Input (${input.length}×${input[0].length} + Padding ${padding})`
+              activePad > 0
+                ? `Input (${input.length}×${input[0].length} + Padding ${activePad})`
                 : `Input (${input.length}×${input[0].length})`
             }
             subtitle="Klik sel gambar: 0 ↔ 10"
             data={result?.padded_input ?? input}
-            cellSize={padding >= 2 ? 36 : 44}
-            fontSize={padding >= 2 ? 12 : 14}
+            cellSize={activePad >= 2 ? 36 : 44}
+            fontSize={activePad >= 2 ? 12 : 14}
             colorMode="input"
-            paddingBorder={padding}
+            paddingBorder={activePad}
             windowCells={windowCells}
             onCellClick={handleToggleInputCell}
           />

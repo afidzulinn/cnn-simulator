@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
 
 export type MatrixColorMode = 'input' | 'sign' | 'output' | 'heat' | 'plain';
 
@@ -26,6 +26,57 @@ export function formatNum(v: number, decimals = 0): string {
     return String(Math.round(clean));
   }
   return Number(clean.toFixed(decimals)).toString();
+}
+
+function EditableCell({
+  value,
+  label,
+  onCommit,
+}: {
+  value: number;
+  label: string;
+  onCommit: (next: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(String(value));
+    }
+  }, [value, focused]);
+
+  return (
+    <input
+      className="cell-input"
+      type="text"
+      inputMode="decimal"
+      aria-label={label}
+      value={draft}
+      onFocus={() => setFocused(true)}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        if (raw === '' || raw === '-' || raw === '.' || raw === '-.') {
+          return;
+        }
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed)) {
+          onCommit(parsed);
+        }
+      }}
+      onBlur={() => {
+        setFocused(false);
+        const parsed = Number(draft);
+        if (Number.isFinite(parsed) && draft.trim() !== '') {
+          onCommit(parsed);
+          setDraft(String(parsed));
+        } else {
+          setDraft(String(value));
+        }
+      }}
+    />
+  );
 }
 
 export function MatrixGrid({
@@ -112,33 +163,39 @@ export function MatrixGrid({
               }
             }
 
-            return (
-              <div
-                key={key}
-                className={classes.join(' ')}
-                style={style}
-                title={`Baris ${r}, Kolom ${c}${isPad ? ' (Padding 0)' : ''}: ${formatNum(val, Math.max(decimals, 2))}`}
-                onClick={() => {
-                  if (!editable && onCellClick) {
-                    onCellClick(r, c);
-                  }
-                }}
-              >
-                {editable && onCellChange ? (
-                  <input
-                    className="cell-input"
-                    type="number"
-                    step="0.5"
-                    aria-label={`Sel baris ${r} kolom ${c}`}
+            const tooltip = `Baris ${r}, Kolom ${c}${isPad ? ' (Padding 0)' : ''}: ${formatNum(val, Math.max(decimals, 2))}`;
+
+            if (editable && onCellChange) {
+              return (
+                <div key={key} className={classes.join(' ')} style={style} title={tooltip}>
+                  <EditableCell
                     value={Number.isFinite(val) ? val : 0}
-                    onChange={(e) => {
-                      const next = parseFloat(e.target.value);
-                      onCellChange(r, c, Number.isFinite(next) ? next : 0);
-                    }}
+                    label={`Sel baris ${r} kolom ${c}`}
+                    onCommit={(next) => onCellChange(r, c, next)}
                   />
-                ) : (
+                </div>
+              );
+            }
+
+            if (onCellClick) {
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  className={classes.join(' ')}
+                  style={style}
+                  title={tooltip}
+                  aria-label={tooltip}
+                  onClick={() => onCellClick(r, c)}
+                >
                   <span>{formatNum(val, decimals)}</span>
-                )}
+                </button>
+              );
+            }
+
+            return (
+              <div key={key} className={classes.join(' ')} style={style} title={tooltip}>
+                <span>{formatNum(val, decimals)}</span>
               </div>
             );
           })

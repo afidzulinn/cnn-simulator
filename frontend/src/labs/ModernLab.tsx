@@ -199,6 +199,7 @@ export function ModernLab() {
       })
       .catch((err: unknown) => {
         if (cancelled) return;
+        setRfResult(null);
         setRfError(err instanceof ApiError ? err.message : 'Gagal menghitung Receptive Field.');
       });
     return () => {
@@ -224,6 +225,7 @@ export function ModernLab() {
       })
       .catch((err: unknown) => {
         if (cancelled) return;
+        setCmpResult(null);
         setCmpError(err instanceof ApiError ? err.message : 'Gagal menghitung perbandingan konvolusi.');
       });
     return () => {
@@ -243,6 +245,7 @@ export function ModernLab() {
       })
       .catch((err: unknown) => {
         if (cancelled) return;
+        setResResult(null);
         setResError(err instanceof ApiError ? err.message : 'Gagal menghitung blok Residual.');
       });
     return () => {
@@ -626,11 +629,35 @@ export function ModernLab() {
                   <div>
                     <strong>Simulasi Nyata pada Tensor Mini RGB (3×5×5)</strong>
                     <p className="muted" style={{ margin: '2px 0 0', fontSize: 13 }}>
-                      Lihat bagaimana <strong>Depthwise Separable</strong> memecah proses menjadi 2
-                      tahap: (1) menyaring masing-masing channel R, G, B secara terpisah, lalu (2)
-                      menggabungkan hasilnya dengan <strong>1×1 Pointwise</strong>.
+                      Bandingkan langsung pada input RGB 3×5×5 yang sama: <strong>Standard Conv</strong>{' '}
+                      memakai 1 kernel 3D penuh sekaligus, sedangkan <strong>Depthwise Separable</strong>{' '}
+                      memecahnya menjadi saringan per-channel + penggabungan <strong>1×1 Pointwise</strong>.
                     </p>
                   </div>
+
+                  <div className="conv-equation-row">
+                    {cmpResult.sample_demo.input_channels.map((ch, cIdx) => (
+                      <MatrixGrid
+                        key={`in-${cIdx}`}
+                        title={`Input ${['Merah (R)', 'Hijau (G)', 'Biru (B)'][cIdx]}`}
+                        data={ch}
+                        cellSize={28}
+                        fontSize={10}
+                        colorMode="input"
+                      />
+                    ))}
+                    <span className="op-symbol">→</span>
+                    <MatrixGrid
+                      title="Standard Conv 3D"
+                      subtitle="Kernel 3×3×3 penuh"
+                      data={cmpResult.sample_demo.standard_out}
+                      cellSize={34}
+                      fontSize={10}
+                      decimals={1}
+                      colorMode="output"
+                    />
+                  </div>
+
                   <div className="conv-equation-row">
                     {cmpResult.sample_demo.depthwise_maps.map((m, cIdx) => (
                       <MatrixGrid

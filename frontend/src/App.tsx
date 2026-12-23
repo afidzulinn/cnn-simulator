@@ -82,10 +82,18 @@ export function App() {
       </header>
 
       <main className="main-container">
-        {activeTab === 'basic' && <BasicConvLab />}
-        {activeTab === 'pipeline' && <PipelineLab />}
-        {activeTab === 'training' && <TrainingLab />}
-        {activeTab === 'modern' && <ModernLab />}
+        <div hidden={activeTab !== 'basic'}>
+          <BasicConvLab isActive={activeTab === 'basic'} />
+        </div>
+        <div hidden={activeTab !== 'pipeline'}>
+          <PipelineLab />
+        </div>
+        <div hidden={activeTab !== 'training'}>
+          <TrainingLab isActive={activeTab === 'training'} />
+        </div>
+        <div hidden={activeTab !== 'modern'}>
+          <ModernLab />
+        </div>
       </main>
     </div>
   );
